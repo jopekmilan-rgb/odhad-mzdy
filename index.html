@@ -140,6 +140,11 @@ textarea{width:100%;font:13px/1.3 ui-monospace,monospace;padding:8px;border:1px 
     <input type="file" id="fileImp" accept="application/json,.json" hidden>
   </div>
   <div id="expPanel" hidden><textarea id="expTxt" readonly rows="5"></textarea><div class="btns"><button class="sec" id="btnKop">Kopírovať</button><button class="sec" id="btnStiahni">Stiahnuť súbor</button></div><div class="hint">Ulož si text niekam do bezpečia (napr. Poznámky). Stiahnutie súboru nemusí v každom prostredí fungovať, kopírovanie áno.</div></div>
+  <label for="kvKluc">Priemerný zárobok podľa štvrťroka (€/h)</label>
+  <div class="hint">Platí pre všetky mesiace v danom štvrťroku (napr. Q1 2027 = jan–mar). Ručná hodnota priamo v mesiaci má prednosť.</div>
+  <div class="btns"><select id="kvKluc"></select><input type="text" inputmode="decimal" id="kvVal" placeholder="napr. 12,3456"><button class="sec" id="btnKv">Uložiť</button></div>
+  <div id="kvZoznam" class="hint"></div>
+  <div id="chybaKv"></div>
   <label for="osobTxt">Osobné nastavenia (vlož JSON)</label>
   <div class="hint" id="osobStav"></div>
   <textarea id="osobTxt" rows="3" placeholder="Sem vlož osobné nastavenia"></textarea>
@@ -175,13 +180,16 @@ const KONFIGY = {
     }
   }
 };
+// Rok 2027: nezdaniteľná časť 516,64 €/mes. (6 199,62 € ročne); odvody a daň 19 % bez zmeny (overené sekundárne, viď README/testy).
+KONFIGY[2027] = Object.assign({}, KONFIGY[2026], { rok: 2027, nezdanitelna: 51664 });
 
 // Očakávaný tvar osobných nastavení (ukladá sa len v zariadení)
 function overOsobne(o) {
   const chyby = [];
   const cisla = ['hodinovaSadzba', 'zmenaH', 'nocnaZmenaH', 'vedenie', 'dochadzkovy', 'doprava', 'zrazka', 'danBonus', 'dvzDen4'];
   for (const k of cisla) if (!(o && typeof o[k] === 'number' && isFinite(o[k]))) chyby.push(k);
-  if (!(o && o.sadzby4 && ['sobota', 'nedela', 'noc'].every(k => typeof o.sadzby4[k] === 'number'))) chyby.push('sadzby4');
+  const s4ok = x => x && ['sobota', 'nedela', 'noc'].every(k => typeof x[k] === 'number' && isFinite(x[k]));
+  if (!(o && (Array.isArray(o.sadzby4) ? o.sadzby4.length && o.sadzby4.every(x => s4ok(x) && typeof x.od === 'string') : s4ok(o.sadzby4)))) chyby.push('sadzby4');
   if (!(o && Array.isArray(o.vernostne) && o.vernostne.length && o.vernostne.every(x => x && typeof x.od === 'string' && typeof x.suma === 'number'))) chyby.push('vernostne');
   if (!(o && Array.isArray(o.stravne) && o.stravne.length && o.stravne.every(x => x && typeof x.od === 'string' && typeof x.prispevok === 'number' && typeof x.zdanena === 'number'))) chyby.push('stravne');
   if (chyby.length) throw new Error('Chýbajú alebo sú chybné polia: ' + chyby.join(', '));
@@ -196,7 +204,7 @@ function konfigPre(ym, osobne) {
   overOsobne(osobne);
   return Object.assign({}, k, {
     hodinovaSadzba: osobne.hodinovaSadzba, zmenaH: osobne.zmenaH, nocnaZmenaH: osobne.nocnaZmenaH,
-    sadzby4: osobne.sadzby4, danBonus: osobne.danBonus, stravne: osobne.stravne,
+    sadzby4: Array.isArray(osobne.sadzby4) ? obdobie(osobne.sadzby4, String(ym).slice(0, 7)) : osobne.sadzby4, danBonus: osobne.danBonus, stravne: osobne.stravne,
     pn: Object.assign({}, k.pn, { dvzDen4: osobne.dvzDen4 }),
     osobne: osobne
   });
@@ -221,6 +229,9 @@ function predoslyKvartal(ym) {            // 3 mesiace predchádzajúceho štvr�
   return [mesiacPosun(prvy, -3), mesiacPosun(prvy, -2), mesiacPosun(prvy, -1)];
 }
 
+function kvartalKluc(ym) {               // '2027-02' -> '2027-Q1'
+  return ym.slice(0, 4) + '-Q' + (Math.floor((parseInt(ym.slice(5, 7), 10) - 1) / 3) + 1);
+}
 // priemerný zárobok: mesiace = [{hruba(centy), dovolenka(centy), hodiny}] -> €/h (4 desatinné)
 function priemer(mesiace) {
   let c = 0, h = 0;
@@ -311,7 +322,7 @@ function vypocet(inp, osobne) {
            zrazka: o.zrazka, zrazkaNazov: o.zrazkaNazov || 'Osobná zrážka', naUcet };
 }
 const CORE = { KONFIGY, overOsobne, konfigPre, obdobie, vypocet, priemer, zmenyStravne, doprava, dochadzkovy,
-               pomocka, pnNahrada, mesiacPosun, predoslyKvartal, roundDiv, eurNaCenty };
+               pomocka, pnNahrada, mesiacPosun, predoslyKvartal, kvartalKluc, roundDiv, eurNaCenty };
 /*CORE-END*/
 </script>
 
@@ -365,12 +376,16 @@ function obnov() {
   // priemerný zárobok z histórie (predchádzajúci štvrťrok)
   const kv = CORE.predoslyKvartal(ym).map(mesiacRec);
   const hAvg = $('hAvg');
-  if (kv.every(r => r && r.vyp)) {
+  const kk = CORE.kvartalKluc(ym), avgKv = (db.nast.priemery || {})[kk];
+  if (avgKv != null && avgKv !== '') {
+    if (!manual('avg')) $('avg').value = String(avgKv).replace('.', ',');
+    hAvg.textContent = 'zadaný pre ' + kk.replace('-', ' ') + ' (Nastavenia)';
+  } else if (kv.every(r => r && r.vyp)) {
     const a = CORE.priemer(kv.map(r => ({ hruba: r.vyp.hruba, dovolenka: r.vyp.dovolenka, hodiny: r.vyp.hodiny })));
     if (!manual('avg')) $('avg').value = a.toFixed(4).replace('.', ',');
     hAvg.textContent = 'auto z ' + CORE.predoslyKvartal(ym).join(', ');
   } else {
-    if (!manual('avg') && !maHodnotu('avg')) $('avg').value = '';
+    if (!manual('avg')) $('avg').value = '';   // automaticky doplnená hodnota z iného mesiaca/štvrťroka nesmie zostať
     hAvg.textContent = 'chýba história predch. štvrťroka, zadaj ručne z pásky';
   }
   if (manual('avg')) hAvg.textContent = 'ručne (páska je záväzná)';
@@ -483,7 +498,7 @@ function histRender() {
 // ---- udalosti ----
 document.addEventListener('input', e => {
   const id = e.target.id;
-  if (id === 'mesiac') { AUTO.forEach(a => $(a).classList.remove('manual')); obnov(); return; }
+  if (id === 'mesiac') { AUTO.forEach(a => $(a).classList.remove('manual')); const kk = CORE.kvartalKluc($('mesiac').value || ''); if ([...$('kvKluc').options].some(o => o.value === kk)) $('kvKluc').value = kk; obnov(); return; }
   if (!POLIA.includes(id)) return;
   if (AUTO.includes(id)) $(id).classList.add('manual');
   if (['P','V','E','nocZ','aDov','aLv','aPn'].includes(id)) { /* pomôcka prepíše len nemanuálne polia */ }
@@ -549,6 +564,26 @@ $('fileImp').onchange = e => {
   rd.readAsText(f); e.target.value = '';
 };
 $('btnImpTxt').onclick = () => { importuj($('impTxt').value); $('impTxt').value = ''; };
+function kvRender() {
+  const sel = $('kvKluc'), pr = db.nast.priemery || {};
+  if (!sel.options.length) {
+    const y0 = new Date().getFullYear();
+    for (let y = y0 - 1; y <= y0 + 2; y++) for (let q = 1; q <= 4; q++) sel.add(new Option(y + ' Q' + q, y + '-Q' + q));
+    sel.value = CORE.kvartalKluc($('mesiac').value || (y0 + '-01'));
+  }
+  const k = Object.keys(pr).sort();
+  $('kvZoznam').innerHTML = k.length ? k.map(x => '<div class="row"><span>' + x.replace('-', ' ') + '</span><span class="v">' + String(pr[x]).replace('.', ',') + ' €/h <button class="mini" data-kvdel="' + x + '">✕</button></span></div>').join('') : 'Zatiaľ nič nezadané.';
+}
+$('btnKv').onclick = () => {
+  const t = $('kvVal').value.trim().replace(/\s/g, '').replace(',', '.'), n = parseFloat(t);
+  if (!(n > 0 && n < 1000) || !/^\d+(\.\d{1,4})?$/.test(t)) { $('chybaKv').innerHTML = '<div class="err">Zadaj číslo v €/h, najviac 4 desatinné miesta (napr. 12,3456).</div>'; return; }
+  db.nast.priemery = Object.assign({}, db.nast.priemery); db.nast.priemery[$('kvKluc').value] = t;
+  uloz(); $('kvVal').value = ''; $('chybaKv').innerHTML = ''; kvRender(); obnov();
+};
+$('kvZoznam').onclick = e => {
+  const k = e.target.getAttribute && e.target.getAttribute('data-kvdel'); if (!k) return;
+  delete db.nast.priemery[k]; uloz(); kvRender(); obnov();
+};
 function osobStav() { $('osobStav').innerHTML = OSOBNE ? '<span class="pos">Osobné nastavenia: načítané.</span> Sú len v tomto zariadení.' : '<span class="neg">Osobné nastavenia chýbajú.</span> Bez nich appka nič nespočíta.'; }
 $('btnOsob').onclick = () => {
   try {
@@ -570,7 +605,7 @@ function init() {
   $('setTema').value = db.nast.tema || 'auto'; $('setFarba').value = db.nast.farba || 'modra';
   OSOBNE = db.nast.osobne || null;
   vzhladPouzi(); panelPouzi(); exportInfo(); vratInfo(); osobStav();
-  histRender(); obnov();
+  kvRender(); histRender(); obnov();
 }
 init();
 </script>
